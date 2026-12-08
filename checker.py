@@ -1,12 +1,23 @@
 import asyncio
-import time
 import random
 import webbrowser as wb
-from discord import send_discord_alert
+import subprocess
 from notification import send_alert
 
+last_tid = None
 class RateLimitError(Exception):
     pass
+
+class CheckFailed(Exception):
+    pass
+
+def open_ticket_fast(url: str):
+    subprocess.Popen(
+        ["open", "-g", "-a", "Safari", url],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True
+    )
 
 def build_api_url(event_id: str, quantity: int) -> str:
     return (
@@ -16,15 +27,18 @@ def build_api_url(event_id: str, quantity: int) -> str:
 
 async def check_ticket_availability(context, event_id: str, quantity: int, first_run: bool) -> str:
     # Visit event page to establish session
-    if first_run:
-        event_url = f"https://www.ticketmaster.ie/event/{event_id}"
-        page = await context.new_page()
-        await page.goto(event_url, wait_until="networkidle")
-        await page.close()
+    # if first_run:
+    #     event_url = f"https://www.ticketmaster.ie/event/{event_id}"
+    #     page = await context.new_page()
+    #     # await page.goto(event_url, wait_until="networkidle")
+    #     # await page.close()
 
     # Fetch API after session is active
     api_url = build_api_url(event_id, quantity)
     response = await context.request.get(api_url)
+    # print(response.status)
+    # print(response.headers.get("content-type"))
+    # print(await response.text())
 
     if response.status == 429:
         raise RateLimitError(f"429 Too Many Requests for {api_url}")
@@ -32,7 +46,6 @@ async def check_ticket_availability(context, event_id: str, quantity: int, first
         raise RuntimeError(f"API returned {response.status} for {api_url}")
 
     data = await response.json()
-    quantity_available = data.get("quantity", 0)
     picks = data.get("picks", [])
     return picks[0] if len(picks) > 0 else None
 
@@ -55,21 +68,17 @@ async def safe_check_ticket_availability(context, event_id: str, quantity: int, 
             print(f"[WARN] Attempt {attempt+1} failed: {e}. Retrying in {wait_time:.1f}s...")
             await asyncio.sleep(wait_time)
     print("[ERROR] All retry attempts failed. Assuming no tickets available.")
-    return None
+    raise CheckFailed("Failed to check ticket availability after all retry attempts.")
 
-async def handle_ticket_status(is_available: bool, event_id: str, quantity: int, tid=None, context=None):
+async def handle_ticket_status(is_available: bool, event_id: str, quantity: int, gotopage: bool, is_unsuccessful: bool, tid=None):
+    global last_tid
     event_url = f"https://secure.ticketmaster.ie/{event_id}/{tid}?qty={quantity}" if is_available else f"https://www.ticketmaster.ie/event/{event_id}"
-    
-    if is_available:
+    if is_available and tid is not None and tid != last_tid:
+        if gotopage:
+            open_ticket_fast(event_url)  # Open in a new tab if possible
+        send_alert("justin_tm_ep_alerts", event_url, "✅ There is a ticket available!")
         print(f"✅ TICKETS AVAILABLE for event {event_id} (qty {quantity}) \n{event_url}\n")
-        # message = f"✅ TICKETS AVAILABLE for event {event_id} (qty {quantity}) \n{event_url}"
-        
-        # page = await context.new_page()
-        # await page.goto(event_url)
-        # await page.wait_for_timeout(10000)
-        wb.open(event_url, new=2)  # Open in a new tab if possible
-    else:
+        last_tid = tid
+    elif gotopage and is_unsuccessful:
         print("❌ No tickets\n")
-        # message = f"❌ No tickets available for event {event_id} (qty {quantity})"
-
-    send_alert("justin_tm_ep_alerts", event_url)
+        send_alert("justin_tm_ep_alerts", event_url, f"❌ No tickets available for event {event_id} (qty {quantity})")
